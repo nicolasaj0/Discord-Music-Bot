@@ -50,6 +50,11 @@ export class GuildQueue {
       console.log(`[Conexão Voz] Canal ${channel.name}: ${oldState.status} -> ${newState.status}`);
     });
 
+    // Captura erros no socket de voz para evitar exceções não tratadas
+    this.connection.on('error', (error) => {
+      console.error(`[Conexão Voz] Erro no socket da guild ${this.guildId}:`, error.message);
+    });
+
     // Cria o player de áudio se não existir
     if (!this.player) {
       this.player = createAudioPlayer();

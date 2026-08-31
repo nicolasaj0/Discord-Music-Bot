@@ -81,3 +81,12 @@ client.login(token).catch(error => {
   console.error('Verifique se o token no arquivo .env é válido e se o bot tem as configurações corretas.\n');
   console.error(error);
 });
+
+// 5. Blindagem Anti-Crash (Tratamento de exceções e rejeições assíncronas globais)
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('[Anti-Crash] Rejeição assíncrona não tratada capturada:', reason);
+});
+
+process.on('uncaughtException', (err, origin) => {
+  console.error('[Anti-Crash] Exceção não capturada capturada:', err);
+});
