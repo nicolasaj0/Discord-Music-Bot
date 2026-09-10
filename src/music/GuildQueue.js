@@ -27,6 +27,7 @@ export class GuildQueue {
     this.player = null;
     this.textChannel = null;
     this.idleTimeout = null;
+    this.preResolveTimeout = null;
     this.audioProcess = null; // Processo do yt-dlp ativo
   }
 
@@ -206,8 +207,10 @@ export class GuildQueue {
       this.player.play(resource);
 
       // Pré-resolve a próxima faixa após 5s para dar tempo do buffer de áudio estabilizar na VM
-      setTimeout(() => {
+      this.clearPreResolveTimeout();
+      this.preResolveTimeout = setTimeout(() => {
         this.preResolveNextTrack();
+        this.preResolveTimeout = null;
       }, 5000);
 
       // Envia notificação de reprodução com botões (Painel do DJ 2.0)
@@ -276,6 +279,7 @@ export class GuildQueue {
    * Pula a música atual
    */
   skip() {
+    this.clearPreResolveTimeout();
     if (!this.currentTrack) return false;
     
     if (this.audioProcess) {
@@ -400,6 +404,16 @@ export class GuildQueue {
   }
 
   /**
+   * Limpa o timer de pré-resolução
+   */
+  clearPreResolveTimeout() {
+    if (this.preResolveTimeout) {
+      clearTimeout(this.preResolveTimeout);
+      this.preResolveTimeout = null;
+    }
+  }
+
+  /**
    * Calcula o tempo estimado em milissegundos até que uma música no índice desejado toque.
    * @param {number} [trackIndex] - O índice da música na fila (opcional, por padrão o fim da fila)
    * @returns {number} - Tempo em milissegundos
@@ -428,6 +442,7 @@ export class GuildQueue {
    */
   destroy() {
     this.clearIdleTimeout();
+    this.clearPreResolveTimeout();
     this.tracks = [];
     this.currentTrack = null;
     
