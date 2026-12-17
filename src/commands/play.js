@@ -13,6 +13,55 @@ const HAS_COOKIES = fs.existsSync('./cookies.txt');
 
 const { getData, getTracks } = spotifyUrlInfo(fetch);
 
+/**
+ * Obtém metadados de um vídeo do YouTube via oEmbed (leve, sem CPU/Python),
+ * com fallback para yt-dlp apenas se o vídeo não permitir embed.
+ * @param {string} videoUrl
+ */
+async function fetchYouTubeVideoMetadata(videoUrl) {
+  try {
+    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(videoUrl)}&format=json`;
+    const response = await fetch(oembedUrl, { signal: AbortSignal.timeout(5000) });
+    if (response.ok) {
+      const data = await response.json();
+      return {
+        title: data.title || 'Música do YouTube',
+        url: videoUrl,
+        duration: 0,
+        durationLabel: 'YouTube',
+        thumbnail: data.thumbnail_url || null,
+        author: data.author_name || 'Desconhecido'
+      };
+    }
+  } catch {
+    // Segue para o fallback via yt-dlp caso oEmbed falhe ou dê timeout
+  }
+
+  const ytOptions = {
+    dumpSingleJson: true,
+    noWarnings: true,
+    jsRuntimes: ['deno', 'node']
+  };
+  if (HAS_COOKIES) {
+    ytOptions.cookies = './cookies.txt';
+  }
+
+  const videoData = await youtubedl(videoUrl, ytOptions);
+  if (!videoData) {
+    throw new Error('Não foi possível obter as informações do vídeo do YouTube.');
+  }
+
+  const durationMs = (videoData.duration || 0) * 1000;
+  return {
+    title: videoData.title || 'Música do YouTube',
+    url: videoData.webpage_url || videoData.url || videoUrl,
+    duration: durationMs,
+    durationLabel: formatDuration(durationMs),
+    thumbnail: videoData.thumbnail || videoData.thumbnails?.[0]?.url || null,
+    author: videoData.uploader || videoData.channel || 'Desconhecido'
+  };
+}
+
 export default {
   data: new SlashCommandBuilder()
     .setName('play')
@@ -65,7 +114,7 @@ export default {
           dumpSingleJson: true,
           flatPlaylist: true,
           noWarnings: true,
-          extractorArgs: 'youtube:player_client=default,-android_sdkless'
+          jsRuntimes: ['deno', 'node']
         };
 
         if (HAS_COOKIES) {
@@ -95,20 +144,9 @@ export default {
       }
       // 2. VÍDEO DO YOUTUBE
       else if (validation === 'yt_video') {
-        const searchResults = await play.search(query, { limit: 1 });
-        
-        if (!searchResults || searchResults.length === 0) {
-          throw new Error('Não foi possível obter as informações do vídeo do YouTube.');
-        }
-
-        const video = searchResults[0];
+        const video = await fetchYouTubeVideoMetadata(query);
         tracksToAdd.push({
-          title: video.title,
-          url: video.url,
-          duration: video.durationInSec * 1000,
-          durationLabel: formatDuration(video.durationInSec * 1000),
-          thumbnail: video.thumbnails[0]?.url || null,
-          author: video.channel?.name || 'Desconhecido',
+          ...video,
           unresolved: false,
           platform: 'youtube',
           requestedBy: requester

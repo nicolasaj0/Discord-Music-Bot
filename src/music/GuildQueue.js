@@ -217,7 +217,7 @@ export class GuildQueue {
         format: 'bestaudio[ext=webm]/bestaudio/best',
         limitRate: '1M',
         noPlaylist: true,
-        extractorArgs: 'youtube:player_client=default,-android_sdkless'
+        jsRuntimes: ['deno', 'node']
       };
 
       if (HAS_COOKIES) {
@@ -226,10 +226,16 @@ export class GuildQueue {
 
       const subprocess = youtubedl.exec(this.currentTrack.url, ytOptions);
 
+      let stderrOutput = '';
+      subprocess.stderr?.on('data', (chunk) => {
+        stderrOutput += chunk.toString();
+      });
+
       // Evita o erro de Unhandled Promise Rejection (e flood de binários no log) quando o processo é finalizado ou morto
       subprocess.catch((err) => {
         if (subprocess.killed || err.signal === 'SIGTERM' || err.signal === 'SIGKILL' || (err.message && (err.message.includes('SIGTERM') || err.message.includes('SIGKILL')))) return;
-        console.error(`[yt-dlp] Processo finalizado com erro: ${err.message}`);
+        const details = (err.stderr || stderrOutput || err.message || '').trim();
+        console.error(`[yt-dlp] Processo finalizado com erro:\n${details}`);
       });
 
       this.audioProcess = subprocess;
@@ -238,7 +244,7 @@ export class GuildQueue {
         console.error(`Erro no processo do yt-dlp da guild ${this.guildId}:`, err);
       });
 
-      const resource = await this._createResourceForStream(subprocess);
+      const resource = await this._createResourceForStream(subprocess, () => stderrOutput);
 
       // Aborta caso a faixa tenha sido pulada ou parada durante o demuxProbe
       if (this.audioProcess !== subprocess || !this.player) {
@@ -456,8 +462,9 @@ export class GuildQueue {
    * Cria o AudioResource usando passthrough WebmOpus/OggOpus quando volume === 1.0,
    * evitando FFmpeg e re-encode do opusscript na VM. Ativa inlineVolume apenas se != 1.0.
    * @param {object} subprocess
+   * @param {Function} [getStderr]
    */
-  async _createResourceForStream(subprocess) {
+  async _createResourceForStream(subprocess, getStderr = () => '') {
     if (this.volume !== 1.0) {
       const resource = createAudioResource(subprocess.stdout, {
         inputType: StreamType.Arbitrary,
@@ -468,12 +475,32 @@ export class GuildQueue {
     }
 
     try {
-      const { stream, type } = await demuxProbe(subprocess.stdout, 2048);
+      const { stream, type } = await demuxProbe(subprocess.stdout, 4096);
+
+      // Se o yt-dlp encerrou sem emitir nenhum byte (ex: HTTP 403 ou cookies expirados), falha explicitamente
+      if (stream.readableLength === 0 && !subprocess.killed) {
+        await Promise.race([
+          subprocess.catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 300))
+        ]);
+        const stderrLines = getStderr()
+          .split(/\r?\n/)
+          .filter((line) => line.includes('ERROR:'))
+          .join(' | ');
+        throw new Error(stderrLines || 'yt-dlp encerrou sem retornar dados de áudio.');
+      }
+
       return createAudioResource(stream, {
         inputType: type,
         inlineVolume: false
       });
-    } catch {
+    } catch (error) {
+      if (subprocess.exitCode && subprocess.exitCode !== 0) {
+        throw error;
+      }
+      if (subprocess.stdout.readableEnded && subprocess.stdout.readableLength === 0) {
+        throw error;
+      }
       return createAudioResource(subprocess.stdout, {
         inputType: StreamType.Arbitrary,
         inlineVolume: false
