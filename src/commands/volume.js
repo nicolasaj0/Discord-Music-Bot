@@ -28,8 +28,13 @@ export default {
     const volume = interaction.options.getInteger('valor');
     queue.setVolume(volume);
 
+    const isPassthroughActive = queue.player?.state?.resource && !queue.player.state.resource.volume;
+    const suffix = isPassthroughActive
+      ? '\n*(A faixa atual está em modo passthrough direto; o novo volume será aplicado a partir da próxima música.)*'
+      : '';
+
     return interaction.reply({
-      embeds: [createSuccessEmbed('Volume Alterado', `O volume foi definido para **${volume}%**.`)]
+      embeds: [createSuccessEmbed('Volume Alterado', `O volume foi definido para **${volume}%**.${suffix}`)]
     });
   }
 };

@@ -4,16 +4,42 @@ import {
   createAudioResource, 
   AudioPlayerStatus, 
   VoiceConnectionStatus,
-  StreamType
+  StreamType,
+  demuxProbe,
+  entersState
 } from '@discordjs/voice';
-import { EmbedBuilder } from 'discord.js';
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle } from 'discord.js';
 import play from 'play-dl';
 import youtubedl from 'youtube-dl-exec';
 import fs from 'fs';
-import { createMusicEmbed, createErrorEmbed } from '../utils/embeds.js';
+import { createMusicEmbed, createErrorEmbed, createInfoEmbed } from '../utils/embeds.js';
 
 // Cacheia a verificação de disco para evitar I/O bloqueante a cada música
 const HAS_COOKIES = fs.existsSync('./cookies.txt');
+
+// Botões do Painel do DJ reutilizados em todas as faixas
+const DJ_PANEL_ROW = new ActionRowBuilder().addComponents(
+  new ButtonBuilder()
+    .setCustomId('btn_play_pause')
+    .setLabel('⏯️ Pausar/Tocar')
+    .setStyle(ButtonStyle.Primary),
+  new ButtonBuilder()
+    .setCustomId('btn_skip')
+    .setLabel('⏭️ Pular')
+    .setStyle(ButtonStyle.Secondary),
+  new ButtonBuilder()
+    .setCustomId('btn_shuffle')
+    .setLabel('🔀 Embaralhar')
+    .setStyle(ButtonStyle.Secondary),
+  new ButtonBuilder()
+    .setCustomId('btn_loop')
+    .setLabel('🔁 Repetir')
+    .setStyle(ButtonStyle.Secondary),
+  new ButtonBuilder()
+    .setCustomId('btn_stop')
+    .setLabel('⏹️ Parar')
+    .setStyle(ButtonStyle.Danger)
+);
 
 export class GuildQueue {
   constructor(guildId, manager) {
@@ -22,10 +48,11 @@ export class GuildQueue {
     this.tracks = [];
     this.currentTrack = null;
     this.loopMode = 'off'; // 'off', 'track', 'queue'
-    this.volume = 0.5; // 0.0 a 1.0 (padrão 50%)
+    this.volume = 1.0; // 0.0 a 1.0 (padrão 100% para habilitar passthrough WebmOpus sem FFmpeg)
     this.connection = null;
     this.player = null;
     this.textChannel = null;
+    this.channelName = '';
     this.idleTimeout = null;
     this.preResolveTimeout = null;
     this.audioProcess = null; // Processo do yt-dlp ativo
@@ -38,28 +65,55 @@ export class GuildQueue {
    */
   join(channel, textChannel) {
     this.textChannel = textChannel;
+    this.channelName = channel.name;
     this.clearIdleTimeout();
 
+    const hasActiveConnection =
+      this.connection && this.connection.state.status !== VoiceConnectionStatus.Destroyed;
+
+    if (hasActiveConnection && this.connection.joinConfig?.channelId === channel.id) {
+      if (this.player) {
+        this.connection.subscribe(this.player);
+      }
+      return;
+    }
+
+    const prevConnection = this.connection;
     this.connection = joinVoiceChannel({
       channelId: channel.id,
       guildId: channel.guild.id,
       adapterCreator: channel.guild.voiceAdapterCreator,
     });
 
-    // Monitora o estado da conexão
-    this.connection.on('stateChange', (oldState, newState) => {
-      console.log(`[Conexão Voz] Canal ${channel.name}: ${oldState.status} -> ${newState.status}`);
-    });
+    // Registra listeners apenas quando uma nova instância de conexão é criada
+    if (this.connection !== prevConnection) {
+      this.connection.on('stateChange', (oldState, newState) => {
+        console.log(`[Conexão Voz] Canal ${this.channelName}: ${oldState.status} -> ${newState.status}`);
+      });
 
-    // Captura erros no socket de voz para evitar exceções não tratadas
-    this.connection.on('error', (error) => {
-      console.error(`[Conexão Voz] Erro no socket da guild ${this.guildId}:`, error.message);
-    });
+      // Captura erros no socket de voz para evitar exceções não tratadas
+      this.connection.on('error', (error) => {
+        console.error(`[Conexão Voz] Erro no socket da guild ${this.guildId}:`, error.message);
+      });
+
+      // Monitora desconexões
+      this.connection.on(VoiceConnectionStatus.Disconnected, async () => {
+        try {
+          // Tenta se reconectar automaticamente se for uma desconexão temporária
+          await Promise.race([
+            entersState(this.connection, VoiceConnectionStatus.Signalling, 5000),
+            entersState(this.connection, VoiceConnectionStatus.Connecting, 5000),
+          ]);
+        } catch (error) {
+          // Desconexão real: limpa a fila
+          this.destroy();
+        }
+      });
+    }
 
     // Cria o player de áudio se não existir
     if (!this.player) {
       this.player = createAudioPlayer();
-      this.connection.subscribe(this.player);
 
       // Monitora o estado do player
       this.player.on('stateChange', (oldState, newState) => {
@@ -83,19 +137,7 @@ export class GuildQueue {
       });
     }
 
-    // Monitora desconexões
-    this.connection.on(VoiceConnectionStatus.Disconnected, async () => {
-      try {
-        // Tenta se reconectar automaticamente se for uma desconexão temporária
-        await Promise.race([
-          entersState(this.connection, VoiceConnectionStatus.Signalling, 5000),
-          entersState(this.connection, VoiceConnectionStatus.Connecting, 5000),
-        ]);
-      } catch (error) {
-        // Desconexão real: limpa a fila
-        this.destroy();
-      }
-    });
+    this.connection.subscribe(this.player);
   }
 
   /**
@@ -196,13 +238,12 @@ export class GuildQueue {
         console.error(`Erro no processo do yt-dlp da guild ${this.guildId}:`, err);
       });
 
-      const resource = createAudioResource(subprocess.stdout, {
-        inputType: StreamType.Arbitrary,
-        inlineVolume: true
-      });
+      const resource = await this._createResourceForStream(subprocess);
 
-      // Aplica o volume configurado
-      resource.volume.setVolume(this.volume);
+      // Aborta caso a faixa tenha sido pulada ou parada durante o demuxProbe
+      if (this.audioProcess !== subprocess || !this.player) {
+        return;
+      }
 
       this.player.play(resource);
 
@@ -215,35 +256,9 @@ export class GuildQueue {
 
       // Envia notificação de reprodução com botões (Painel do DJ 2.0)
       if (this.textChannel && this.currentTrack) {
-        const { ActionRowBuilder, ButtonBuilder, ButtonStyle } = await import('discord.js');
-        
-        const row = new ActionRowBuilder()
-          .addComponents(
-            new ButtonBuilder()
-              .setCustomId('btn_play_pause')
-              .setLabel('⏯️ Pausar/Tocar')
-              .setStyle(ButtonStyle.Primary),
-            new ButtonBuilder()
-              .setCustomId('btn_skip')
-              .setLabel('⏭️ Pular')
-              .setStyle(ButtonStyle.Secondary),
-            new ButtonBuilder()
-              .setCustomId('btn_shuffle')
-              .setLabel('🔀 Embaralhar')
-              .setStyle(ButtonStyle.Secondary),
-            new ButtonBuilder()
-              .setCustomId('btn_loop')
-              .setLabel('🔁 Repetir')
-              .setStyle(ButtonStyle.Secondary),
-            new ButtonBuilder()
-              .setCustomId('btn_stop')
-              .setLabel('⏹️ Parar')
-              .setStyle(ButtonStyle.Danger)
-          );
-
         this.textChannel.send({
           embeds: [createMusicEmbed(this.currentTrack, 'Tocando Agora', this.currentTrack.requestedBy)],
-          components: [row]
+          components: [DJ_PANEL_ROW]
         }).catch(console.error);
       }
     } catch (error) {
@@ -438,6 +453,35 @@ export class GuildQueue {
   }
 
   /**
+   * Cria o AudioResource usando passthrough WebmOpus/OggOpus quando volume === 1.0,
+   * evitando FFmpeg e re-encode do opusscript na VM. Ativa inlineVolume apenas se != 1.0.
+   * @param {object} subprocess
+   */
+  async _createResourceForStream(subprocess) {
+    if (this.volume !== 1.0) {
+      const resource = createAudioResource(subprocess.stdout, {
+        inputType: StreamType.Arbitrary,
+        inlineVolume: true
+      });
+      resource.volume.setVolume(this.volume);
+      return resource;
+    }
+
+    try {
+      const { stream, type } = await demuxProbe(subprocess.stdout, 2048);
+      return createAudioResource(stream, {
+        inputType: type,
+        inlineVolume: false
+      });
+    } catch {
+      return createAudioResource(subprocess.stdout, {
+        inputType: StreamType.Arbitrary,
+        inlineVolume: false
+      });
+    }
+  }
+
+  /**
    * Limpa e destroi a fila do servidor
    */
   destroy() {
@@ -463,19 +507,4 @@ export class GuildQueue {
 
     this.manager.deleteQueue(this.guildId);
   }
-}
-
-// Auxiliar para importar dinamicamente o entersState se necessário
-async function entersState(connection, status, timeout) {
-  const { entersState: djsEntersState } = await import('@discordjs/voice');
-  return djsEntersState(connection, status, timeout);
-}
-
-// Auxiliar para criar embeds de informação
-function createInfoEmbed(title, description) {
-  return new EmbedBuilder()
-    .setColor(0x1E90FF)
-    .setTitle(`ℹ️ ${title}`)
-    .setDescription(description)
-    .setTimestamp();
 }

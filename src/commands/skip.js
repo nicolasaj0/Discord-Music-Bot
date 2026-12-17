@@ -17,10 +17,11 @@ export default {
       });
     }
 
+    const skippedTitle = queue.currentTrack.title;
     const skipped = queue.skip();
     if (skipped) {
       return interaction.reply({
-        embeds: [createSuccessEmbed('Música Pulada', `Pulou **${queue.currentTrack.title}**.`)]
+        embeds: [createSuccessEmbed('Música Pulada', `Pulou **${skippedTitle}**.`)]
       });
     } else {
       return interaction.reply({
